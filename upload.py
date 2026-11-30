@@ -1,4 +1,4 @@
-"""Upload device_files to MicroPython; release busy macOS or Windows ports."""
+"""Upload device_files to an ESP32, restart it, and stream its serial output."""
 
 import argparse
 import codecs
@@ -15,6 +15,7 @@ import time
 DEVICE_FILES = Path(__file__).resolve().parent / "device_files"
 COMMAND_TIMEOUT = 90
 RELEASE_TIMEOUT = 5
+SERIAL_STARTUP_DELAY = "8"
 
 
 def parse_args() -> argparse.Namespace:
@@ -221,7 +222,11 @@ def collect_files() -> list[Path]:
 
 def upload_files(port: str, files: list[Path]) -> None:
     """Copy files in one connection, preserving their relative directories."""
-    command = [sys.executable, "-m", "mpremote", "connect", port, "resume"]
+    command = [
+        sys.executable, "-m", "mpremote", "connect", port,
+        "sleep", SERIAL_STARTUP_DELAY, "resume",
+        "exec", "print('ESP32 connection OK')", "+",
+    ]
     directories = sorted(
         {parent for item in files for parent in item.relative_to(DEVICE_FILES).parents
          if parent != Path(".")},
@@ -242,7 +247,21 @@ def upload_files(port: str, files: list[Path]) -> None:
         print(f"Uploading {target}", flush=True)
         command.extend(["fs", "cp", str(item), target, "+"])
     command.append("disconnect")
+    print(f"Waiting {SERIAL_STARTUP_DELAY} seconds for ESP32 to be ready...", flush=True)
     subprocess.run(command, timeout=COMMAND_TIMEOUT, check=True)
+
+
+def reset_esp32(port: str) -> None:
+    print("Restarting ESP32.", flush=True)
+    print(f"Waiting {SERIAL_STARTUP_DELAY} seconds for ESP32 to be ready...", flush=True)
+    subprocess.run(
+        [
+            sys.executable, "-m", "mpremote", "connect", port,
+            "sleep", SERIAL_STARTUP_DELAY, "reset",
+        ],
+        timeout=COMMAND_TIMEOUT,
+        check=True,
+    )
 
 
 def monitor_port(port: str) -> None:
@@ -250,13 +269,8 @@ def monitor_port(port: str) -> None:
     from serial import Serial
 
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    print("Listening to device logs. Press Ctrl+C to stop.", flush=True)
+    print("Listening to device logs. Press Ctrl+C or Stop in PyCharm to stop.", flush=True)
     with Serial(port, baudrate=115200, timeout=0.2) as connection:
-        # Enter friendly REPL and soft-reset on the open connection.
-        connection.write(b"\r\x02")
-        connection.flush()
-        connection.write(b"\x04")
-        connection.flush()
         while True:
             data = connection.read(connection.in_waiting or 1)
             if data:
@@ -274,7 +288,8 @@ def main() -> int:
         print(f"Selected port: {port}", flush=True)
         release_port(port)
         upload_files(port, files)
-        print("Upload completed. Opening monitor and restarting MicroPython.", flush=True)
+        print("Upload completed.", flush=True)
+        reset_esp32(port)
         monitor_port(port)
         return 0
     except (RuntimeError, OSError, ValueError, EOFError, subprocess.SubprocessError) as exc:
